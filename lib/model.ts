@@ -10,10 +10,6 @@
 //
 // The value model is fitted on the snapshot's own tokenised peers (protocols that already record
 // a market cap), never on a hardcoded list of names:
-//   0. a robustness cap first: a peer's market cap enters the model at no more than the
-//      97.5th-percentile market-cap-to-TVL ratio of all peers, so one peer whose token trades
-//      at hundreds of times its TVL — a value set by something other than the protocol's
-//      locked value — cannot price a whole category or bend the fits;
 //   1. a size curve: OLS in log10 space, log10(mcap) = a + b * log10(tvl), over every peer;
 //   2. a category multiple: the median mcap/TVL of the protocol's category peers, shrunk toward
 //      the global median multiple with weight n/(n+6);
@@ -22,8 +18,6 @@
 //   4. the base log-value blends the estimates: 50/50 size curve and category multiple, or
 //      40/30/30 when a category curve exists for the protocol's category;
 //   5. momentum (7-day TVL change) and track record (age since first tracked) adjust it.
-// The stated range around each estimate is set by the row's own confidence: the weaker the
-// evidence behind a row, the wider its range, instead of one flat band for the whole board.
 // Every row also carries a confidence score built from the category's peer support, the
 // fit quality of the curve that priced it, and whether its size sits inside the range
 // that curve was fitted on. Every figure the dashboard shows is recomputed from the
@@ -74,8 +68,6 @@ export interface Fit {
   a: number;
   b: number;
   r2: number;
-  /** The robustness cap on peer market caps: the 97.5th percentile of peer mcap/TVL. */
-  ratioCap: number;
   globalMultiple: number;
   /** Median log10 TVL over all tokenised peers, the confidence distance anchor. */
   peerMedianLogTvl: number;
@@ -112,9 +104,6 @@ export interface ModelBreakdown {
   /** Confidence in the estimate, 0..1, from peer count, fit quality and TVL distance. */
   confidence: number;
   confidence_tier: 'High' | 'Medium' | 'Low';
-  /** Half-width of the stated range in log10: 0.30 + 0.40 * (1 - confidence), so a
-   * thin-evidence row states a wider range than a well-supported one. */
-  range_half_dex: number;
 }
 
 /** One scored candidate before ranks are assigned. */
@@ -124,8 +113,6 @@ interface Scored {
   implied: number;
   low: number;
   high: number;
-  /** This row's range half-width in log10, from its confidence. */
-  rangeDex: number;
   sizeCurveValue: number;
   categoryMultiple: number;
   momentumFactor: number;
@@ -203,10 +190,6 @@ export interface Radar {
     globalMultiple: number;
     /** How many categories earned their own shrunk log-log fit (8+ tokenised peers). */
     categoryFitCount: number;
-    /** Of those fits, how many price at least one row on this board. */
-    categoryCurvesUsed: number;
-    /** The robustness cap applied to peer market caps (97.5th-percentile mcap/TVL). */
-    ratioCap: number;
   };
   categoryMultiples: { category: string | null; peers: number; multiple: number }[];
   rows: RadarRow[];
@@ -319,34 +302,14 @@ function fitLine(xs: number[], ys: number[]): { a: number; b: number; r2: number
 /** Minimum tokenised peers for a category to earn its own log-log fit. */
 const CATEGORY_FIT_MIN_PEERS = 8;
 
-/** The R2 a given line scores on paired points, without refitting it. */
-function r2OfLine(a: number, b: number, xs: number[], ys: number[]): number {
-  const n = xs.length;
-  const meanY = ys.reduce((s, v) => s + v, 0) / n;
-  let ssTot = 0;
-  let ssRes = 0;
-  for (let i = 0; i < n; i++) {
-    ssTot += (ys[i]! - meanY) ** 2;
-    ssRes += (ys[i]! - (a + b * xs[i]!)) ** 2;
-  }
-  return ssTot > 0 ? 1 - ssRes / ssTot : 0;
-}
-
 /** Fit the peer model: the log-log size curve, shrunk category multiples and category fits. */
 export function fitPeers(snapshot: Snapshot): Fit {
   const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
-  // The robustness cap: no peer enters the model at more than the 97.5th-percentile
-  // market-cap-to-TVL ratio. On any snapshot a handful of tokens trade at ratios in the
-  // hundreds because their value is set by something other than the protocol's locked
-  // value (a treasury trade, a card business, a meme); left uncapped, a single such peer
-  // becomes its category's median and prices every pre-token protocol in it.
-  const ratioCap = quantile(peers.map((p) => p.mcap_usd! / p.tvl_usd), 0.975);
-  const effMcap = (p: Protocol): number => Math.min(p.mcap_usd!, p.tvl_usd * ratioCap);
   const global = fitLine(
     peers.map((p) => Math.log10(p.tvl_usd)),
-    peers.map((p) => Math.log10(effMcap(p))),
+    peers.map((p) => Math.log10(p.mcap_usd!)),
   );
-  const globalMultiple = median(peers.map((p) => effMcap(p) / p.tvl_usd));
+  const globalMultiple = median(peers.map((p) => p.mcap_usd! / p.tvl_usd));
   const peerLogTvls = peers.map((p) => Math.log10(p.tvl_usd));
   const peerMedianLogTvl = median(peerLogTvls);
   const peerP05LogTvl = quantile(peerLogTvls, 0.05);
@@ -362,7 +325,7 @@ export function fitPeers(snapshot: Snapshot): Fit {
   const categoryFits = new Map<string, CategoryFit>();
   const categoryPeerStats = new Map<string, CategoryPeerStats>();
   for (const [key, members] of byCategory) {
-    const ratios = members.map((p) => effMcap(p) / p.tvl_usd);
+    const ratios = members.map((p) => p.mcap_usd! / p.tvl_usd);
     const catMedian = median(ratios);
     const multiple = (ratios.length * catMedian + 6 * globalMultiple) / (ratios.length + 6);
     categoryMultiples.set(key, { n: ratios.length, multiple });
@@ -370,25 +333,15 @@ export function fitPeers(snapshot: Snapshot): Fit {
     if (members.length >= CATEGORY_FIT_MIN_PEERS) {
       const own = fitLine(
         members.map((p) => Math.log10(p.tvl_usd)),
-        members.map((p) => Math.log10(effMcap(p))),
+        members.map((p) => Math.log10(p.mcap_usd!)),
       );
-      // Shrink the category's own line toward the global line, weight n/(n+8). The R2 the
-      // board reports for the category is the shrunk line's own score on the category's
-      // peers — the fit quality of the curve that actually priced the row, not of the
-      // unshrunk line that was blended away.
+      // Shrink the category's own line toward the global line, weight n/(n+8).
       const w = members.length / (members.length + 8);
-      const shrunkA = w * own.a + (1 - w) * global.a;
-      const shrunkB = w * own.b + (1 - w) * global.b;
       categoryFits.set(key, {
         n: members.length,
-        a: shrunkA,
-        b: shrunkB,
-        r2: r2OfLine(
-          shrunkA,
-          shrunkB,
-          members.map((p) => Math.log10(p.tvl_usd)),
-          members.map((p) => Math.log10(effMcap(p))),
-        ),
+        a: w * own.a + (1 - w) * global.a,
+        b: w * own.b + (1 - w) * global.b,
+        r2: own.r2,
         weight: w,
       });
     }
@@ -398,7 +351,6 @@ export function fitPeers(snapshot: Snapshot): Fit {
     a: global.a,
     b: global.b,
     r2: global.r2,
-    ratioCap,
     globalMultiple,
     peerMedianLogTvl,
     peerP05LogTvl,
@@ -490,14 +442,8 @@ function score(p: Protocol, snapshot: Snapshot, fit: Fit, watchlist: boolean): S
   const momentumFactor = p.change_7d === null ? 1 : 1 + 0.01 * clamp(p.change_7d, -25, 25);
   const days = ageInDays(snapshot.as_of, p.listed_at);
   const ageYears = days === null ? null : days / 365.25;
-  // Track record: +6% per year tracked, capped at four years. A young protocol's
-  // discount phases in on a ramp over its first six months (0.90 at listing rising to
-  // the curve's 1.03 at half a year) instead of stepping from 0.90 to the full curve at
-  // exactly one quarter — a cliff no evidence supports.
   let ageFactor = 1;
-  if (ageYears !== null) {
-    ageFactor = ageYears < 0.5 ? 0.9 + (1.03 - 0.9) * (ageYears / 0.5) : 1 + 0.06 * Math.min(ageYears, 4);
-  }
+  if (ageYears !== null) ageFactor = ageYears < 0.25 ? 0.9 : 1 + 0.06 * Math.min(ageYears, 4);
   const implied = Math.max(1, Math.round(10 ** baseLog * momentumFactor * ageFactor));
   // Confidence: how much evidence backs this row's estimate, recalibrated in v3 so the
   // score measures support rather than size. Peer support counts the category's
@@ -526,11 +472,6 @@ function score(p: Protocol, snapshot: Snapshot, fit: Fit, watchlist: boolean): S
     distanceScore = clamp(1 - excess / 0.75, 0, 1);
   }
   const confidence = roundTo(0.4 * peerScore + 0.35 * fitScore + 0.25 * distanceScore, 3);
-  // The stated range is this row's own: half-width 0.30 in log10 for the best-supported
-  // rows, widening to 0.70 as confidence falls to zero. One flat band for the whole
-  // board would claim the same precision for a one-peer category as for a forty-peer
-  // fit, which the confidence score itself says is not true.
-  const rangeDex = roundTo(0.3 + 0.4 * (1 - confidence), 3);
   const breakdown: ModelBreakdown = {
     size_curve_usd: Math.round(10 ** sizeLog),
     category_multiple: roundTo(categoryMultiple, 6),
@@ -544,15 +485,13 @@ function score(p: Protocol, snapshot: Snapshot, fit: Fit, watchlist: boolean): S
     age_factor: roundTo(ageFactor, 4),
     confidence,
     confidence_tier: confidenceTier(confidence),
-    range_half_dex: rangeDex,
   };
   return {
     p,
     watchlist,
     implied,
-    low: Math.max(1, Math.round(implied * 10 ** -rangeDex)),
-    high: Math.round(implied * 10 ** rangeDex),
-    rangeDex,
+    low: Math.max(1, Math.round(implied * 10 ** -0.45)),
+    high: Math.round(implied * 10 ** 0.45),
     sizeCurveValue: Math.round(10 ** sizeLog),
     categoryMultiple,
     momentumFactor,
@@ -592,8 +531,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   let previous = Number.POSITIVE_INFINITY;
   for (const row of chosen) {
     row.implied = Math.min(row.implied, previous);
-    row.low = Math.max(1, Math.round(row.implied * 10 ** -row.rangeDex));
-    row.high = Math.round(row.implied * 10 ** row.rangeDex);
+    row.low = Math.max(1, Math.round(row.implied * 10 ** -0.45));
+    row.high = Math.round(row.implied * 10 ** 0.45);
     previous = row.implied;
   }
   const board: BoardRow[] = chosen.map((row, i) => ({
@@ -635,8 +574,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const categoryMultiples = [...fit.categoryMultiples.entries()]
     .map(([key, v]) => ({ category: key === '' ? null : key, peers: v.n, multiple: roundTo(v.multiple, 6) }))
     .sort((x, y) => (x.category ?? '') < (y.category ?? '') ? -1 : (x.category ?? '') > (y.category ?? '') ? 1 : 0);
-  const boardCategories = new Set(board.map((r) => r.category ?? ''));
-  const categoryCurvesUsed = [...fit.categoryFits.keys()].filter((k) => boardCategories.has(k)).length;
   const radar: Radar = {
     asOf: snapshot.as_of,
     stats: {
@@ -647,8 +584,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       fit: { a: roundTo(fit.a, 6), b: roundTo(fit.b, 6), r2: roundTo(fit.r2, 6) },
       globalMultiple: roundTo(fit.globalMultiple, 6),
       categoryFitCount: fit.categoryFits.size,
-      categoryCurvesUsed,
-      ratioCap: roundTo(fit.ratioCap, 3),
     },
     categoryMultiples,
     rows,
@@ -1068,52 +1003,12 @@ function farmSteps(row: Scored): string[] {
   ];
 }
 
-/** The core action's own duration in minutes, per category — the figure each
- * category's step 2 text states. The plan's setup time is the 20 minutes step 1
- * states for the wallet setup plus this, derived per row rather than one constant
- * wearing a per-row label. Categories without their own entry use the generic 15. */
-const CORE_SETUP_MINUTES: Record<string, number> = {
-  Lending: 15,
-  Dexs: 20,
-  Yield: 10,
-  RWA: 30,
-  'Risk Curators': 10,
-  'Onchain Capital Allocator': 10,
-  'Basis Trading': 10,
-  CDP: 20,
-  Restaking: 15,
-  Derivatives: 20,
-  'Yield Aggregator': 10,
-  Chain: 20,
-  'Staking Pool': 10,
-  'Liquidity Manager': 15,
-  'Prediction Market': 20,
-  CeDeFi: 10,
-  Farm: 15,
-  'Leveraged Farming': 20,
-  'Anchor BTC': 20,
-  'Decentralized BTC': 15,
-  'Dual-Token Stablecoin': 15,
-  'Collateral Markets': 20,
-  'CDP Manager': 25,
-  Payments: 15,
-  'Stablecoin Wrapper': 10,
-  'OTC Marketplace': 25,
-  'Governance Incentives': 15,
-  Insurance: 15,
-  'Crypto Card Issuer': 20,
-  'Uncollateralized Lending': 15,
-  Indexes: 10,
-  'Interest Rate Derivatives': 20,
-};
-
 /** The summary figures the detail view shows beside the plan. */
 function farmSummary(row: Scored): FarmSummary {
   const f = planFigures(row);
-  const coreMinutes = (row.p.category !== null ? CORE_SETUP_MINUTES[row.p.category] : undefined) ?? 15;
   return {
     total_cost_usd: f.totalCost,
-    setup_time: `about ${20 + coreMinutes} minutes`,
+    setup_time: 'about 35 minutes',
     weekly_upkeep: `about ${f.weeklyMinutes} minutes and ~$${(2 * f.gasMid).toFixed(2)} of gas`,
     horizon: `${f.weeks} weeks`,
     weeks: f.weeks,

@@ -38,7 +38,7 @@
     'Watchlist <b>' + s.watchlistCount + '/' + s.watchlistCount + '</b> covered',
     '<b>' + s.rows + '</b> ranked',
     'Model: <b>' + s.peerCount + '</b> token peers',
-    '<b>' + s.categoryCurvesUsed + '</b> category curves pricing the board'
+    '<b>' + s.categoryFitCount + '</b> category curves fitted'
   ].map(function (c) { return '<span class="chip">' + c + '</span>'; }).join('');
 
   // Filter options, from the rows themselves.
@@ -146,32 +146,6 @@
       'Confidence is ' + b.confidence_tier.toLowerCase() + ' (' + b.confidence.toFixed(2) + '): ' + curve + '.';
   }
 
-  // The value waterfall: the same figures the breakdown lists, drawn as bars on a
-  // log10 scale so the blend can be read at a glance — which estimate pulls the
-  // value up, which holds it down, and where the blended base lands before the
-  // momentum and track-record factors move it to the implied value.
-  function waterfallHtml(r) {
-    var b = r.breakdown;
-    var parts = [
-      ['TVL (snapshot)', r.tvl, 'wf-tvl'],
-      ['Size curve', b.size_curve_usd, 'wf-part'],
-      ['Category multiple', b.category_multiple_usd, 'wf-part']
-    ];
-    if (b.category_curve_usd !== null) parts.push(['Category curve', b.category_curve_usd, 'wf-part']);
-    parts.push(['Blended base', b.base_value_usd, 'wf-base']);
-    parts.push(['Implied value', r.implied, 'wf-final']);
-    var logs = parts.map(function (p) { return Math.log10(Math.max(1, p[1])); });
-    var lo = Math.min.apply(null, logs) - 0.15;
-    var hi = Math.max.apply(null, logs) + 0.15;
-    var rowsHtml = parts.map(function (p) {
-      var w = ((Math.log10(Math.max(1, p[1])) - lo) / (hi - lo)) * 100;
-      return '<div class="wf-row"><span class="wf-k">' + p[0] + '</span>' +
-        '<span class="wf-track"><span class="wf-bar ' + p[2] + '" style="width:' + Math.max(2, w).toFixed(1) + '%"></span></span>' +
-        '<span class="wf-v">' + money(p[1]) + '</span></div>';
-    }).join('');
-    return '<div class="waterfall"><div class="wf-title">Value waterfall (log scale)</div>' + rowsHtml + '</div>';
-  }
-
   function showDetail(slug) {
     var r = bySlug[slug];
     if (!r) return;
@@ -204,7 +178,7 @@
       ' &middot; records no token in the snapshot</p></div>' +
       '<div class="big-value"><div class="cap">Implied launch value</div><div class="amount">' + money(r.implied) + '</div></div></div>' +
       '<div class="rangebar"><div class="track"><div class="marker" style="left:' + pos.toFixed(1) + '%"></div></div>' +
-      '<div class="ends"><span>low ' + money(r.low) + '</span><span>estimate range (x10<sup>±' + b.range_half_dex.toFixed(2) + '</sup>, set by this row\'s confidence)</span><span>high ' + money(r.high) + '</span></div></div>' +
+      '<div class="ends"><span>low ' + money(r.low) + '</span><span>estimate range (x10<sup>±0.45</sup>)</span><span>high ' + money(r.high) + '</span></div></div>' +
       '<div class="cards">' +
       '<div class="card"><h3>Snapshot facts</h3><dl class="facts">' +
       '<dt>TVL</dt><dd>' + money(r.tvl) + '</dd>' +
@@ -223,7 +197,7 @@
       '<li><span class="k">Momentum factor (7d)</span><span class="v">x' + b.momentum_factor.toFixed(2) + '</span></li>' +
       '<li><span class="k">Track-record factor</span><span class="v">x' + b.age_factor.toFixed(2) + '</span></li>' +
       '<li class="total"><span class="k">Implied value</span><span class="v">' + money(r.implied) + ' (' + r.multiple.toFixed(2) + 'x TVL)</span></li>' +
-      '</ul>' + waterfallHtml(r) +
+      '</ul>' +
       '<div class="conf-block"><div class="conf-head"><span>Confidence</span><span class="conf conf-' +
       b.confidence_tier.toLowerCase() + '">' + b.confidence_tier + ' · ' + b.confidence.toFixed(2) + '</span></div>' +
       '<div class="conf-meter"><div class="conf-fill conf-' + b.confidence_tier.toLowerCase() +
